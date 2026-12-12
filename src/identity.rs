@@ -10,6 +10,8 @@ use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 
+use signal_hook::iterator::Signals;
+
 const MARKER: &str = "RCAL_SELF_RESPONSIBLE";
 
 unsafe extern "C" {
@@ -30,7 +32,9 @@ pub fn run_self_responsible() -> Option<i32> {
     let exe = std::env::current_exe().ok()?;
     let exe_c = cstr(exe.as_os_str())?;
 
-    let args: Vec<CString> = std::env::args_os().map(|a| cstr(&a)).collect::<Option<_>>()?;
+    let args: Vec<CString> = std::env::args_os()
+        .map(|a| cstr(&a))
+        .collect::<Option<_>>()?;
     let mut envs: Vec<CString> = std::env::vars_os()
         .map(|(k, v)| {
             let mut kv = k.as_bytes().to_vec();
@@ -53,25 +57,63 @@ pub fn run_self_responsible() -> Option<i32> {
         }
         let mut pid: libc::pid_t = 0;
         let ok = responsibility_spawnattrs_setdisclaim(&mut attr, 1) == 0
-            && libc::posix_spawn(&mut pid, exe_c.as_ptr(), ptr::null(), &attr, argv.as_ptr(), envp.as_ptr()) == 0;
+            && libc::posix_spawn(
+                &mut pid,
+                exe_c.as_ptr(),
+                ptr::null(),
+                &attr,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            ) == 0;
         libc::posix_spawnattr_destroy(&mut attr);
         if !ok {
             return None;
         }
+        Some(wait_for_child(pid))
+    }
+}
 
-        // The child shares our terminal and process group, so Ctrl-C reaches
-        // it directly; we just wait and pass its result on.
-        let mut status = 0;
-        while libc::waitpid(pid, &mut status, 0) == -1 {
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return Some(1);
+fn wait_for_child(pid: libc::pid_t) -> i32 {
+    // Terminal signals normally reach both processes; an agent might instead
+    // signal only the launcher. Forward catchable termination signals to the
+    // child as well. Keep its PID reserved until the forwarder is shut down.
+    if let Ok(mut signals) = Signals::new([libc::SIGTERM, libc::SIGINT, libc::SIGHUP]) {
+        let handle = signals.handle();
+        std::thread::scope(|scope| {
+            if let Ok(forwarder) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for signal in signals.forever() {
+                    unsafe { libc::kill(pid, signal) };
+                }
+            }) {
+                let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+                while unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as _,
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                } == -1
+                {
+                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        break;
+                    }
+                }
+                handle.close();
+                let _ = forwarder.join();
             }
+        });
+    }
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return 1;
         }
-        Some(if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status)
-        } else {
-            128 + libc::WTERMSIG(status)
-        })
+    }
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        128 + libc::WTERMSIG(status)
     }
 }
 
