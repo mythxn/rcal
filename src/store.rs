@@ -3,18 +3,20 @@
 use std::sync::mpsc;
 use std::time::Duration as StdDuration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
 use chrono::{DateTime, Local, TimeZone};
+use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
-use objc2::AllocAnyThread;
 use objc2_event_kit::{
     EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStore,
     EKRecurrenceEnd, EKRecurrenceFrequency, EKRecurrenceRule, EKSource, EKSourceType, EKSpan,
 };
 use objc2_foundation::{NSArray, NSDate, NSError, NSString};
 use serde::Serialize;
+
+use crate::when::{advance_day, start_of_day};
 
 pub struct Store {
     inner: Retained<EKEventStore>,
@@ -53,8 +55,10 @@ pub struct EventInfo {
     pub recurring: bool,
     /// e.g. "every month", "every 6 months until 2027-12-31"
     pub repeat: Option<String>,
+    pub complex_repeat: bool,
     /// Minutes before the start (all-day events: before 09:00 that day).
     pub alerts_minutes_before: Vec<i64>,
+    pub absolute_alerts: Vec<DateTime<Local>>,
 }
 
 /// All-day events have no start time, so their alerts count from 09:00.
@@ -94,8 +98,7 @@ pub struct EventChanges<'a> {
 impl Store {
     /// Opens the event store, asking macOS for calendar access the first time.
     pub fn open() -> Result<Self> {
-        let status =
-            unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) };
+        let status = unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) };
         let inner = unsafe { EKEventStore::new() };
 
         if status == EKAuthorizationStatus::FullAccess {
@@ -107,7 +110,7 @@ impl Store {
             bail!(
                 "calendar access is turned off for this app.\n\
                  Turn it on in System Settings > Privacy & Security > Calendars, \
-                 for the terminal app you run rcal from, then try again."
+                 for rcal (or its launcher if macOS lists it there), then try again."
             );
         }
         // NotDetermined or WriteOnly: ask for full access.
@@ -124,8 +127,13 @@ impl Store {
             let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
             bail!(
                 "calendar access was not granted{reason}. Turn it on in \
-                 System Settings > Privacy & Security > Calendars for the app you run rcal from."
+                 System Settings > Privacy & Security > Calendars for rcal (or its launcher)."
             );
+        }
+        // EventKit requires a reset if the store was used before the grant.
+        unsafe {
+            inner.reset();
+            inner.refreshSourcesIfNecessary();
         }
         Ok(Self { inner })
     }
@@ -144,7 +152,8 @@ impl Store {
         let pos = |acc: &str| order.iter().position(|t| t == acc).unwrap_or(usize::MAX);
         let mut out: Vec<_> = cals.iter().map(|c| calendar_info(c)).collect();
         out.sort_by(|a, b| {
-            (pos(&a.account), a.title.to_lowercase()).cmp(&(pos(&b.account), b.title.to_lowercase()))
+            (pos(&a.account), a.title.to_lowercase())
+                .cmp(&(pos(&b.account), b.title.to_lowercase()))
         });
         Ok(out)
     }
@@ -182,7 +191,11 @@ impl Store {
         };
         let mut found = by(&|s| unsafe { s.sourceIdentifier() }.to_string() == account);
         if found.is_empty() {
-            found = by(&|s| unsafe { s.title() }.to_string().eq_ignore_ascii_case(account));
+            found = by(&|s| {
+                unsafe { s.title() }
+                    .to_string()
+                    .eq_ignore_ascii_case(account)
+            });
         }
         if found.is_empty() {
             found = by(&|s| account_kind(s).eq_ignore_ascii_case(account));
@@ -190,7 +203,9 @@ impl Store {
         match found.as_slice() {
             [one] => Ok(unsafe { one.calendarsForEntityType(EKEntityType::Event) }.to_vec()),
             [] => bail!("no account called '{account}' (see `rcal accounts`)"),
-            _ => bail!("more than one account matches '{account}'; use its name or id from `rcal accounts`"),
+            _ => bail!(
+                "more than one account matches '{account}'; use its name or id from `rcal accounts`"
+            ),
         }
     }
 
@@ -198,14 +213,27 @@ impl Store {
     /// `Account/Name` when two accounts have calendars with the same name.
     pub fn find_calendar(&self, name_or_id: &str) -> Result<Retained<EKCalendar>> {
         let all = self.event_calendars();
-        if let Some(c) = all.iter().find(|c| unsafe { c.calendarIdentifier() }.to_string() == name_or_id) {
+        if let Some(c) = all
+            .iter()
+            .find(|c| unsafe { c.calendarIdentifier() }.to_string() == name_or_id)
+        {
             return Ok(c.clone());
         }
         let (pool, name) = match name_or_id.split_once('/') {
-            Some((account, name)) if self.account_calendars(account).is_ok() => {
-                (self.account_calendars(account)?, name)
-            }
-            _ => (all, name_or_id),
+            Some((account, name)) => match self.account_calendars(account) {
+                Ok(cals) => (cals, name),
+                Err(e)
+                    if !all.iter().any(|c| {
+                        unsafe { c.title() }
+                            .to_string()
+                            .eq_ignore_ascii_case(name_or_id)
+                    }) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => (all, name_or_id),
+            },
+            None => (all, name_or_id),
         };
         let matches: Vec<_> = pool
             .iter()
@@ -241,18 +269,20 @@ impl Store {
         to: DateTime<Local>,
         calendars: Option<&[Retained<EKCalendar>]>,
     ) -> Vec<Retained<EKEvent>> {
-        let cal_array = calendars.map(|cs| NSArray::from_retained_slice(cs));
+        let cal_array = calendars.map(NSArray::from_retained_slice);
         let predicate = unsafe {
-            self.inner.predicateForEventsWithStartDate_endDate_calendars(
-                &ns_date(from),
-                &ns_date(to),
-                cal_array.as_deref(),
-            )
+            self.inner
+                .predicateForEventsWithStartDate_endDate_calendars(
+                    &ns_date(from),
+                    &ns_date(to),
+                    cal_array.as_deref(),
+                )
         };
         let mut events = unsafe { self.inner.eventsMatchingPredicate(&predicate) }.to_vec();
         events.sort_by(|a, b| {
             let (sa, sb) = unsafe { (a.startDate(), b.startDate()) };
-            sa.timeIntervalSince1970().total_cmp(&sb.timeIntervalSince1970())
+            sa.timeIntervalSince1970()
+                .total_cmp(&sb.timeIntervalSince1970())
         });
         events
     }
@@ -263,11 +293,27 @@ impl Store {
         match on {
             None => unsafe { self.inner.eventWithIdentifier(&NSString::from_str(id)) }
                 .ok_or_else(|| anyhow!("no event with id '{id}'")),
-            Some(day) => self
-                .events(day, day + chrono::Duration::days(1), None)
-                .into_iter()
-                .find(|e| unsafe { e.eventIdentifier() }.is_some_and(|i| i.to_string() == id))
-                .ok_or_else(|| anyhow!("no occurrence of '{id}' on {}", day.date_naive())),
+            Some(day) => {
+                let date = day.date_naive();
+                let next = start_of_day(advance_day(date, 1)?)?;
+                let occurrences = self.events(day, next, None);
+                let mut same_id = occurrences.into_iter().filter(|e| unsafe {
+                    e.eventIdentifier().is_some_and(|i| i.to_string() == id)
+                });
+                let mut found = None;
+                for event in &mut same_id {
+                    let start = unsafe { event.startDate() };
+                    if from_ns_date(&start)?.date_naive() != date {
+                        continue;
+                    }
+                    if found.replace(event).is_some() {
+                        bail!(
+                            "more than one occurrence of '{id}' starts on {date}; use Calendar.app to select the exact occurrence"
+                        );
+                    }
+                }
+                found.ok_or_else(|| anyhow!("no occurrence of '{id}' starts on {date}"))
+            }
         }
     }
 
@@ -276,14 +322,33 @@ impl Store {
     }
 
     pub fn save(&self, event: &EKEvent, future: bool) -> Result<()> {
-        unsafe { self.inner.saveEvent_span_commit_error(event, span(future), true) }
-            .map_err(ns_error)
+        unsafe {
+            self.inner
+                .saveEvent_span_commit_error(event, span(future), true)
+        }
+        .map_err(ns_error)
     }
 
     pub fn remove(&self, event: &EKEvent, future: bool) -> Result<()> {
-        unsafe { self.inner.removeEvent_span_commit_error(event, span(future), true) }
-            .map_err(ns_error)
+        ensure_event_writable(event)?;
+        unsafe {
+            self.inner
+                .removeEvent_span_commit_error(event, span(future), true)
+        }
+        .map_err(ns_error)
     }
+}
+
+pub fn ensure_writable(calendar: &EKCalendar) -> Result<()> {
+    if !unsafe { calendar.allowsContentModifications() } {
+        bail!("calendar '{}' is read-only", unsafe { calendar.title() });
+    }
+    Ok(())
+}
+
+pub fn ensure_event_writable(event: &EKEvent) -> Result<()> {
+    let calendar = unsafe { event.calendar() }.context("event has no calendar")?;
+    ensure_writable(&calendar)
 }
 
 pub fn apply(event: &EKEvent, ch: &EventChanges) {
@@ -317,7 +382,9 @@ pub fn apply(event: &EKEvent, ch: &EventChanges) {
                     Freq::Monthly => EKRecurrenceFrequency::Monthly,
                     Freq::Yearly => EKRecurrenceFrequency::Yearly,
                 };
-                let end = r.until.map(|u| EKRecurrenceEnd::recurrenceEndWithEndDate(&ns_date(u)));
+                let end = r
+                    .until
+                    .map(|u| EKRecurrenceEnd::recurrenceEndWithEndDate(&ns_date(u)));
                 let rule = EKRecurrenceRule::initRecurrenceWithFrequency_interval_end(
                     EKRecurrenceRule::alloc(),
                     freq,
@@ -329,7 +396,11 @@ pub fn apply(event: &EKEvent, ch: &EventChanges) {
             event.setRecurrenceRules(rules.as_deref());
         }
         if let Some(alerts) = &ch.alerts {
-            let base = if event.isAllDay() { ALL_DAY_ALERT_BASE_SECS } else { 0.0 };
+            let base = if event.isAllDay() {
+                ALL_DAY_ALERT_BASE_SECS
+            } else {
+                0.0
+            };
             let list: Vec<Retained<EKAlarm>> = alerts
                 .iter()
                 .map(|m| EKAlarm::alarmWithRelativeOffset(base - (*m as f64) * 60.0))
@@ -339,56 +410,101 @@ pub fn apply(event: &EKEvent, ch: &EventChanges) {
     }
 }
 
-fn repeat_text(e: &EKEvent) -> Option<String> {
-    let rules = unsafe { e.recurrenceRules() }?;
-    let rule = rules.to_vec().into_iter().next()?;
+fn repeat_info(e: &EKEvent) -> Result<(Option<String>, bool)> {
+    let rules = unsafe { e.recurrenceRules() }
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let rule = match rules.as_slice() {
+        [] => return Ok((None, false)),
+        [rule] => rule,
+        _ => return Ok((Some("complex recurrence".into()), true)),
+    };
+    let end = unsafe { rule.recurrenceEnd() };
+    let complex = unsafe {
+        rule.daysOfTheWeek().is_some_and(|a| !a.is_empty())
+            || rule.daysOfTheMonth().is_some_and(|a| !a.is_empty())
+            || rule.daysOfTheYear().is_some_and(|a| !a.is_empty())
+            || rule.weeksOfTheYear().is_some_and(|a| !a.is_empty())
+            || rule.monthsOfTheYear().is_some_and(|a| !a.is_empty())
+            || rule.setPositions().is_some_and(|a| !a.is_empty())
+            || end.as_ref().is_some_and(|e| e.occurrenceCount() > 0)
+    };
+    if complex {
+        return Ok((Some("complex recurrence".into()), true));
+    }
     let (freq, n) = unsafe { (rule.frequency(), rule.interval()) };
     let unit = match freq {
-        f if f == EKRecurrenceFrequency::Daily => "day",
-        f if f == EKRecurrenceFrequency::Weekly => "week",
-        f if f == EKRecurrenceFrequency::Monthly => "month",
-        _ => "year",
+        EKRecurrenceFrequency::Daily => "day",
+        EKRecurrenceFrequency::Weekly => "week",
+        EKRecurrenceFrequency::Monthly => "month",
+        EKRecurrenceFrequency::Yearly => "year",
+        _ => return Ok((Some("complex recurrence".into()), true)),
     };
-    let mut text = if n <= 1 { format!("every {unit}") } else { format!("every {n} {unit}s") };
-    if let Some(end) = unsafe { rule.recurrenceEnd() }.and_then(|e| unsafe { e.endDate() }) {
-        let last = from_ns_date(&end) - chrono::Duration::seconds(1);
-        text.push_str(&format!(" until {}", last.date_naive()));
+    let mut text = if n <= 1 {
+        format!("every {unit}")
+    } else {
+        format!("every {n} {unit}s")
+    };
+    if let Some(end) = end.and_then(|e| unsafe { e.endDate() }) {
+        text.push_str(&format!(" until {}", from_ns_date(&end)?.date_naive()));
     }
-    Some(text)
+    Ok((Some(text), false))
 }
 
-fn alert_minutes(e: &EKEvent) -> Vec<i64> {
-    let base = if unsafe { e.isAllDay() } { ALL_DAY_ALERT_BASE_SECS } else { 0.0 };
-    let mut mins: Vec<i64> = unsafe { e.alarms() }
-        .map(|a| a.to_vec())
-        .unwrap_or_default()
-        .iter()
-        .map(|a| ((base - unsafe { a.relativeOffset() }) / 60.0).round() as i64)
-        .collect();
-    mins.sort_unstable_by(|a, b| b.cmp(a)); // earliest alert first
-    mins
+fn alert_info(e: &EKEvent) -> Result<(Vec<i64>, Vec<DateTime<Local>>)> {
+    let base = if unsafe { e.isAllDay() } {
+        ALL_DAY_ALERT_BASE_SECS
+    } else {
+        0.0
+    };
+    let (mut mins, mut dates) = (Vec::new(), Vec::new());
+    if let Some(alarms) = unsafe { e.alarms() } {
+        for alarm in &alarms {
+            if let Some(date) = unsafe { alarm.absoluteDate() } {
+                dates.push(from_ns_date(&date)?);
+            } else {
+                mins.push(((base - unsafe { alarm.relativeOffset() }) / 60.0).round() as i64);
+            }
+        }
+    }
+    mins.sort_unstable_by(|a, b| b.cmp(a)); // earliest relative alert first
+    dates.sort_unstable();
+    Ok((mins, dates))
 }
 
-pub fn event_info(e: &EKEvent) -> EventInfo {
+pub fn event_info(e: &EKEvent) -> Result<EventInfo> {
+    let (repeat, complex_repeat) = repeat_info(e)?;
+    let (alerts_minutes_before, absolute_alerts) = alert_info(e)?;
     unsafe {
-        EventInfo {
-            id: e.eventIdentifier().map(|s| s.to_string()).unwrap_or_default(),
+        Ok(EventInfo {
+            id: e
+                .eventIdentifier()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             title: e.title().to_string(),
-            start: from_ns_date(&e.startDate()),
-            end: from_ns_date(&e.endDate()),
+            start: from_ns_date(&e.startDate())?,
+            end: from_ns_date(&e.endDate())?,
             all_day: e.isAllDay(),
-            calendar: e.calendar().map(|c| c.title().to_string()).unwrap_or_default(),
+            calendar: e
+                .calendar()
+                .map(|c| c.title().to_string())
+                .unwrap_or_default(),
             account: e
                 .calendar()
                 .and_then(|c| c.source())
                 .map(|s| s.title().to_string())
                 .unwrap_or_default(),
-            location: e.location().map(|s| s.to_string()).filter(|s| !s.is_empty()),
+            location: e
+                .location()
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty()),
             notes: e.notes().map(|s| s.to_string()).filter(|s| !s.is_empty()),
             recurring: e.hasRecurrenceRules(),
-            repeat: repeat_text(e),
-            alerts_minutes_before: alert_minutes(e),
-        }
+            repeat,
+            complex_repeat,
+            alerts_minutes_before,
+            absolute_alerts,
+        })
     }
 }
 
@@ -397,19 +513,25 @@ fn calendar_info(c: &EKCalendar) -> CalendarInfo {
         CalendarInfo {
             id: c.calendarIdentifier().to_string(),
             title: c.title().to_string(),
-            account: c.source().map(|s| s.title().to_string()).unwrap_or_default(),
+            account: c
+                .source()
+                .map(|s| s.title().to_string())
+                .unwrap_or_default(),
             writable: c.allowsContentModifications(),
         }
     }
 }
 
 /// A friendly name for the kind of account. iCloud and Google both sync over
-/// CalDAV, so they're told apart by the account's name and its server.
+/// CalDAV. EventKit doesn't expose the server, so the title is only a hint.
 fn account_kind(s: &EKSource) -> &'static str {
     let (kind, title) = unsafe { (s.sourceType(), s.title().to_string().to_ascii_lowercase()) };
     if kind == EKSourceType::MobileMe || title == "icloud" {
         "iCloud"
-    } else if title.contains("gmail") || title.contains("google") || title.ends_with("@googlemail.com") {
+    } else if title.contains("gmail")
+        || title.contains("google")
+        || title.ends_with("@googlemail.com")
+    {
         "Google"
     } else if kind == EKSourceType::CalDAV {
         "CalDAV"
@@ -427,7 +549,11 @@ fn account_kind(s: &EKSource) -> &'static str {
 }
 
 fn span(future: bool) -> EKSpan {
-    if future { EKSpan::FutureEvents } else { EKSpan::ThisEvent }
+    if future {
+        EKSpan::FutureEvents
+    } else {
+        EKSpan::ThisEvent
+    }
 }
 
 fn opt_ns(s: &str) -> Option<Retained<NSString>> {
@@ -442,7 +568,13 @@ fn ns_date(dt: DateTime<Local>) -> Retained<NSDate> {
     NSDate::dateWithTimeIntervalSince1970(dt.timestamp_millis() as f64 / 1000.0)
 }
 
-fn from_ns_date(d: &NSDate) -> DateTime<Local> {
-    let ms = (d.timeIntervalSince1970() * 1000.0).round() as i64;
-    Local.timestamp_millis_opt(ms).single().unwrap_or_else(Local::now)
+fn from_ns_date(d: &NSDate) -> Result<DateTime<Local>> {
+    let ms = (d.timeIntervalSince1970() * 1000.0).round();
+    if !ms.is_finite() {
+        bail!("EventKit returned a non-finite date");
+    }
+    Local
+        .timestamp_millis_opt(ms as i64)
+        .single()
+        .context("EventKit date is out of range")
 }
