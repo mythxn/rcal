@@ -115,7 +115,7 @@ cargo install --git https://github.com/mythxn/rcal --force
 ## Use it from the terminal
 
 ```bash
-rcal today                                  # today's events
+rcal today                                  # today's events and due reminders
 rcal list                                   # today and the next 6 days
 rcal list --from 2026-12-20 --days 14       # any range
 rcal list -c Work -a google                 # only some calendars or accounts
@@ -203,6 +203,10 @@ moves its alerts, and `--due ""` removes the date. Completing a repeating
 reminder moves it to its next date, and `delete` removes the whole series.
 `--repeat` and `-A` need a due date.
 
+`rcal today` also lists reminders due today or overdue. With `--json` it prints
+`{"events": [...], "reminders": [...]}`; `reminders` is `null` when a `-c` or
+`-a` filter is given, or if they can't be read (the reason goes to stderr).
+
 ### Accounts and calendars
 
 rcal sees every account added in System Settings > Internet Accounts, which is
@@ -235,7 +239,7 @@ System Settings > Privacy & Security > Calendars and Reminders.
 
 - macOS only, since it relies on EventKit.
 - An event that spans several days is listed only under its first visible day.
-- `today` and `list` show events only; reminders have their own `list`.
+- `list` shows events only; reminders have their own `list`.
 - Reminder tags, subtasks, priorities and location alerts can't be set.
 - rcal doesn't invite people to events or show who's attending.
 - To ask for calendar access in its own name, rcal uses

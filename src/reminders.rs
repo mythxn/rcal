@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 
 use anyhow::{Result, anyhow, bail};
 use block2::RcBlock;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveTime, Timelike};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, Timelike};
 use clap::Subcommand;
 use objc2::rc::Retained;
 use objc2_event_kit::{EKAlarm, EKAlarmProximity, EKCalendarItem, EKEntityType, EKReminder};
@@ -97,7 +97,7 @@ pub enum Cmd {
 }
 
 #[derive(Debug, Serialize)]
-struct ReminderInfo {
+pub struct ReminderInfo {
     id: String,
     title: String,
     due: Option<DateTime<Local>>,
@@ -390,6 +390,39 @@ fn fetch(store: &Store, lists: &[String], done: bool) -> Result<Vec<ReminderInfo
     Ok(out)
 }
 
+/// Open reminders due on `day` or before it.
+pub fn due_by(day: NaiveDate) -> Result<Vec<ReminderInfo>> {
+    let mut found = fetch(&Store::open_for(EKEntityType::Reminder)?, &[], false)?;
+    found.retain(|r| r.due.is_some_and(|d| d.date_naive() <= day));
+    Ok(found)
+}
+
+/// The reminders section under `rcal today`.
+pub fn print_due(due: &[ReminderInfo], today: NaiveDate) {
+    if due.is_empty() {
+        return;
+    }
+    println!("\nReminders");
+    for r in due {
+        println!(
+            "  {:<13} {}  · {}{}",
+            due_label(r.due, r.all_day, today),
+            r.title,
+            r.list,
+            if r.recurring { " ↻" } else { "" }
+        );
+        println!("  {:<13} {}", "", r.id);
+    }
+}
+
+fn due_label(due: Option<DateTime<Local>>, all_day: bool, today: NaiveDate) -> String {
+    match due {
+        Some(d) if d.date_naive() < today => format!("overdue {}", d.format("%-d %b")),
+        Some(d) if !all_day => d.format("%H:%M").to_string(),
+        _ => "today".into(),
+    }
+}
+
 fn find(store: &Store, id: &str) -> Result<Retained<EKReminder>> {
     unsafe {
         store
@@ -561,6 +594,19 @@ fn report(verb: &str, r: &ReminderInfo, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn today_labels() {
+        let today: NaiveDate = "2030-06-10".parse().unwrap();
+        for (due, all_day, label) in [
+            ("2030-06-09 23:00", false, "overdue 9 Jun"),
+            ("2030-06-10 08:05", false, "08:05"),
+            ("2030-06-10", true, "today"),
+        ] {
+            let at = parse_when(due).unwrap().at;
+            assert_eq!(due_label(Some(at), all_day, today), label);
+        }
+    }
 
     #[test]
     fn alerts_count_from_due_time_or_nine() {

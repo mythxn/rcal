@@ -203,7 +203,13 @@ impl Store {
     /// The calendars of one account, found by its name, id or kind
     /// (so `google` works when there's a single Google account).
     pub fn account_calendars(&self, account: &str) -> Result<Vec<Retained<EKCalendar>>> {
-        let sources: Vec<Retained<EKSource>> = unsafe { self.inner.sources() }.to_vec();
+        // macOS can list one account twice, once for calendars and once for
+        // reminder lists, so skip the entries that hold none of our kind.
+        let sources: Vec<Retained<EKSource>> = unsafe { self.inner.sources() }
+            .to_vec()
+            .into_iter()
+            .filter(|s| !unsafe { s.calendarsForEntityType(self.kind) }.is_empty())
+            .collect();
         let by = |pick: &dyn Fn(&EKSource) -> bool| -> Vec<Retained<EKSource>> {
             sources.iter().filter(|s| pick(s)).cloned().collect()
         };

@@ -90,10 +90,12 @@ enum Cmd {
         account: Vec<String>,
     },
 
-    /// List today's events
+    /// List today's events, plus reminders due today or overdue
     Today {
+        /// Only these calendars' events (leaves reminders out)
         #[arg(long, short)]
         calendar: Vec<String>,
+        /// Only these accounts' events (leaves reminders out)
         #[arg(long, short)]
         account: Vec<String>,
     },
@@ -277,13 +279,31 @@ fn run(cli: Cli) -> Result<()> {
                 )?,
             };
             let (from, to) = list_range(from, to)?;
-            list(&Store::open()?, from, to, &calendar, &account, json)?;
+            let events = events_in(&Store::open()?, from, to, &calendar, &account)?;
+            if json {
+                return print_json(&events);
+            }
+            print_events(&events, from);
         }
 
         Cmd::Today { calendar, account } => {
             let today = Local::now().date_naive();
             let (from, to) = list_range(today, advance_day(today, 1)?)?;
-            list(&Store::open()?, from, to, &calendar, &account, json)?;
+            let events = events_in(&Store::open()?, from, to, &calendar, &account)?;
+            // A calendar or account filter asks for events only. A reminders
+            // problem (such as no access) must not hide the day's events.
+            let due = (calendar.is_empty() && account.is_empty())
+                .then(|| reminders::due_by(today))
+                .and_then(|found| {
+                    found
+                        .inspect_err(|e| eprintln!("rcal: reminders not shown: {e:#}"))
+                        .ok()
+                });
+            if json {
+                return print_json(&serde_json::json!({"events": events, "reminders": due}));
+            }
+            print_events(&events, from);
+            reminders::print_due(due.as_deref().unwrap_or_default(), today);
         }
 
         Cmd::Show { id, on } => {
@@ -467,14 +487,13 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn list(
+fn events_in(
     store: &Store,
     from: DateTime<Local>,
     to: DateTime<Local>,
     cals: &[String],
     accounts: &[String],
-    json: bool,
-) -> Result<()> {
+) -> Result<Vec<EventInfo>> {
     let filter = if cals.is_empty() && accounts.is_empty() {
         None
     } else {
@@ -490,20 +509,19 @@ fn list(
         }
         Some(chosen)
     };
-    let events = store
+    store
         .events(from, to, filter.as_deref())
         .iter()
         .map(|e| event_info(e))
-        .collect::<Result<Vec<_>>>()?;
-    if json {
-        return print_json(&events);
-    }
+        .collect()
+}
+
+fn print_events(events: &[EventInfo], from: DateTime<Local>) {
     if events.is_empty() {
         println!("No events.");
-        return Ok(());
     }
     let mut day = None;
-    for ev in &events {
+    for ev in events {
         let d = ev.start.max(from).date_naive();
         if day != Some(d) {
             if day.is_some() {
@@ -521,7 +539,6 @@ fn list(
         );
         println!("  {:<13} {}", "", ev.id);
     }
-    Ok(())
 }
 
 type TimeRange = (DateTime<Local>, DateTime<Local>);
