@@ -1,4 +1,5 @@
 mod identity;
+mod reminders;
 mod store;
 mod when;
 
@@ -13,7 +14,7 @@ use when::{
     start_of_day,
 };
 
-/// rcal — read and change your Apple Calendar from the terminal.
+/// rcal — read and change your Apple Calendar and Reminders from the terminal.
 ///
 /// Dates: YYYY-MM-DD, "YYYY-MM-DD HH:MM", HH:MM (today), today, tomorrow.
 /// Durations: 45m, 2h, 1h30m.
@@ -48,6 +49,13 @@ struct Extras {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Read and change your Apple Reminders
+    #[command(visible_alias = "r")]
+    Reminders {
+        #[command(subcommand)]
+        cmd: reminders::Cmd,
+    },
+
     /// List the accounts macOS syncs calendars from (iCloud, Google, ...)
     Accounts {
         /// Open System Settings > Internet Accounts to add one (e.g. Google)
@@ -212,6 +220,8 @@ fn run(cli: Cli) -> Result<()> {
     let json = cli.json;
 
     match cli.cmd {
+        Cmd::Reminders { cmd } => reminders::run(cmd, json)?,
+
         Cmd::Accounts { .. } => {
             let accounts = Store::open()?.accounts();
             if json {

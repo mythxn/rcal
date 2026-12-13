@@ -10,8 +10,9 @@ use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
 use objc2_event_kit::{
-    EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStore,
-    EKRecurrenceEnd, EKRecurrenceFrequency, EKRecurrenceRule, EKSource, EKSourceType, EKSpan,
+    EKAlarm, EKAuthorizationStatus, EKCalendar, EKCalendarItem, EKEntityType, EKEvent,
+    EKEventStore, EKRecurrenceEnd, EKRecurrenceFrequency, EKRecurrenceRule, EKSource, EKSourceType,
+    EKSpan,
 };
 use objc2_foundation::{NSArray, NSDate, NSError, NSString};
 use serde::Serialize;
@@ -19,7 +20,9 @@ use serde::Serialize;
 use crate::when::{advance_day, start_of_day};
 
 pub struct Store {
-    inner: Retained<EKEventStore>,
+    pub(crate) inner: Retained<EKEventStore>,
+    /// Events or reminders: decides which calendars (or lists) are looked at.
+    kind: EKEntityType,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,18 +101,27 @@ pub struct EventChanges<'a> {
 impl Store {
     /// Opens the event store, asking macOS for calendar access the first time.
     pub fn open() -> Result<Self> {
-        let status = unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) };
+        Self::open_for(EKEntityType::Event)
+    }
+
+    pub(crate) fn open_for(kind: EKEntityType) -> Result<Self> {
+        let (what, pane) = if kind == EKEntityType::Reminder {
+            ("reminders", "Reminders")
+        } else {
+            ("calendar", "Calendars")
+        };
+        let status = unsafe { EKEventStore::authorizationStatusForEntityType(kind) };
         let inner = unsafe { EKEventStore::new() };
 
         if status == EKAuthorizationStatus::FullAccess {
             // Pick up accounts added in System Settings since the last run.
             unsafe { inner.refreshSourcesIfNecessary() };
-            return Ok(Self { inner });
+            return Ok(Self { inner, kind });
         }
         if status == EKAuthorizationStatus::Denied || status == EKAuthorizationStatus::Restricted {
             bail!(
-                "calendar access is turned off for this app.\n\
-                 Turn it on in System Settings > Privacy & Security > Calendars, \
+                "{what} access is turned off for this app.\n\
+                 Turn it on in System Settings > Privacy & Security > {pane}, \
                  for rcal (or its launcher if macOS lists it there), then try again."
             );
         }
@@ -119,15 +131,21 @@ impl Store {
             let reason = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
             let _ = tx.send((granted.as_bool(), reason));
         });
-        unsafe { inner.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&handler)) };
+        unsafe {
+            if kind == EKEntityType::Reminder {
+                inner.requestFullAccessToRemindersWithCompletion(RcBlock::as_ptr(&handler));
+            } else {
+                inner.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&handler));
+            }
+        }
         let (granted, reason) = rx
             .recv_timeout(StdDuration::from_secs(120))
-            .map_err(|_| anyhow!("timed out waiting for the calendar access prompt"))?;
+            .map_err(|_| anyhow!("timed out waiting for the {what} access prompt"))?;
         if !granted {
             let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
             bail!(
-                "calendar access was not granted{reason}. Turn it on in \
-                 System Settings > Privacy & Security > Calendars for rcal (or its launcher)."
+                "{what} access was not granted{reason}. Turn it on in \
+                 System Settings > Privacy & Security > {pane} for rcal (or its launcher)."
             );
         }
         // EventKit requires a reset if the store was used before the grant.
@@ -135,17 +153,17 @@ impl Store {
             inner.reset();
             inner.refreshSourcesIfNecessary();
         }
-        Ok(Self { inner })
+        Ok(Self { inner, kind })
     }
 
-    fn event_calendars(&self) -> Vec<Retained<EKCalendar>> {
-        unsafe { self.inner.calendarsForEntityType(EKEntityType::Event) }.to_vec()
+    fn own_calendars(&self) -> Vec<Retained<EKCalendar>> {
+        unsafe { self.inner.calendarsForEntityType(self.kind) }.to_vec()
     }
 
     pub fn calendars(&self, account: Option<&str>) -> Result<Vec<CalendarInfo>> {
         let cals = match account {
             Some(a) => self.account_calendars(a)?,
-            None => self.event_calendars(),
+            None => self.own_calendars(),
         };
         // Same account order as `rcal accounts`: iCloud, Google, others.
         let order: Vec<String> = self.accounts().into_iter().map(|a| a.title).collect();
@@ -167,7 +185,7 @@ impl Store {
                     id: s.sourceIdentifier().to_string(),
                     title: s.title().to_string(),
                     kind: account_kind(&s).to_string(),
-                    calendars: s.calendarsForEntityType(EKEntityType::Event).len(),
+                    calendars: s.calendarsForEntityType(self.kind).len(),
                 }
             })
             .filter(|a| a.calendars > 0)
@@ -201,7 +219,7 @@ impl Store {
             found = by(&|s| account_kind(s).eq_ignore_ascii_case(account));
         }
         match found.as_slice() {
-            [one] => Ok(unsafe { one.calendarsForEntityType(EKEntityType::Event) }.to_vec()),
+            [one] => Ok(unsafe { one.calendarsForEntityType(self.kind) }.to_vec()),
             [] => bail!("no account called '{account}' (see `rcal accounts`)"),
             _ => bail!(
                 "more than one account matches '{account}'; use its name or id from `rcal accounts`"
@@ -212,7 +230,7 @@ impl Store {
     /// Finds a calendar by its id, its name (ignoring case), or
     /// `Account/Name` when two accounts have calendars with the same name.
     pub fn find_calendar(&self, name_or_id: &str) -> Result<Retained<EKCalendar>> {
-        let all = self.event_calendars();
+        let all = self.own_calendars();
         if let Some(c) = all
             .iter()
             .find(|c| unsafe { c.calendarIdentifier() }.to_string() == name_or_id)
@@ -241,6 +259,9 @@ impl Store {
             .collect();
         match matches.as_slice() {
             [one] => Ok((*one).clone()),
+            [] if self.kind == EKEntityType::Reminder => {
+                bail!("no list called '{name_or_id}' (see `rcal reminders lists`)")
+            }
             [] => bail!("no calendar called '{name_or_id}' (see `rcal calendars`)"),
             many => {
                 let opts: Vec<String> = many
@@ -259,6 +280,10 @@ impl Store {
     }
 
     pub fn default_calendar(&self) -> Result<Retained<EKCalendar>> {
+        if self.kind == EKEntityType::Reminder {
+            return unsafe { self.inner.defaultCalendarForNewReminders() }
+                .ok_or_else(|| anyhow!("there's no default list; pass --list"));
+        }
         unsafe { self.inner.defaultCalendarForNewEvents() }
             .ok_or_else(|| anyhow!("there's no default calendar; pass --calendar"))
     }
@@ -375,24 +400,7 @@ pub fn apply(event: &EKEvent, ch: &EventChanges) {
             event.setNotes(opt_ns(n).as_deref());
         }
         if let Some(r) = ch.repeat {
-            let rules = r.map(|r| {
-                let freq = match r.freq {
-                    Freq::Daily => EKRecurrenceFrequency::Daily,
-                    Freq::Weekly => EKRecurrenceFrequency::Weekly,
-                    Freq::Monthly => EKRecurrenceFrequency::Monthly,
-                    Freq::Yearly => EKRecurrenceFrequency::Yearly,
-                };
-                let end = r
-                    .until
-                    .map(|u| EKRecurrenceEnd::recurrenceEndWithEndDate(&ns_date(u)));
-                let rule = EKRecurrenceRule::initRecurrenceWithFrequency_interval_end(
-                    EKRecurrenceRule::alloc(),
-                    freq,
-                    r.every as isize,
-                    end.as_deref(),
-                );
-                NSArray::from_retained_slice(&[rule])
-            });
+            let rules = r.map(rule_array);
             event.setRecurrenceRules(rules.as_deref());
         }
         if let Some(alerts) = &ch.alerts {
@@ -410,7 +418,28 @@ pub fn apply(event: &EKEvent, ch: &EventChanges) {
     }
 }
 
-fn repeat_info(e: &EKEvent) -> Result<(Option<String>, bool)> {
+pub(crate) fn rule_array(r: Repeat) -> Retained<NSArray<EKRecurrenceRule>> {
+    let freq = match r.freq {
+        Freq::Daily => EKRecurrenceFrequency::Daily,
+        Freq::Weekly => EKRecurrenceFrequency::Weekly,
+        Freq::Monthly => EKRecurrenceFrequency::Monthly,
+        Freq::Yearly => EKRecurrenceFrequency::Yearly,
+    };
+    let end = r
+        .until
+        .map(|u| unsafe { EKRecurrenceEnd::recurrenceEndWithEndDate(&ns_date(u)) });
+    let rule = unsafe {
+        EKRecurrenceRule::initRecurrenceWithFrequency_interval_end(
+            EKRecurrenceRule::alloc(),
+            freq,
+            r.every as isize,
+            end.as_deref(),
+        )
+    };
+    NSArray::from_retained_slice(&[rule])
+}
+
+pub(crate) fn repeat_info(e: &EKCalendarItem) -> Result<(Option<String>, bool)> {
     let rules = unsafe { e.recurrenceRules() }
         .map(|a| a.to_vec())
         .unwrap_or_default();
@@ -556,19 +585,19 @@ fn span(future: bool) -> EKSpan {
     }
 }
 
-fn opt_ns(s: &str) -> Option<Retained<NSString>> {
+pub(crate) fn opt_ns(s: &str) -> Option<Retained<NSString>> {
     (!s.is_empty()).then(|| NSString::from_str(s))
 }
 
-fn ns_error(e: Retained<NSError>) -> anyhow::Error {
+pub(crate) fn ns_error(e: Retained<NSError>) -> anyhow::Error {
     anyhow!("Calendar refused the change: {}", e.localizedDescription())
 }
 
-fn ns_date(dt: DateTime<Local>) -> Retained<NSDate> {
+pub(crate) fn ns_date(dt: DateTime<Local>) -> Retained<NSDate> {
     NSDate::dateWithTimeIntervalSince1970(dt.timestamp_millis() as f64 / 1000.0)
 }
 
-fn from_ns_date(d: &NSDate) -> Result<DateTime<Local>> {
+pub(crate) fn from_ns_date(d: &NSDate) -> Result<DateTime<Local>> {
     let ms = (d.timeIntervalSince1970() * 1000.0).round();
     if !ms.is_finite() {
         bail!("EventKit returned a non-finite date");

@@ -14,7 +14,8 @@ calendars on your Mac. It handles all-day and repeating events and alerts.
 
 rcal is a single Rust binary that talks to macOS through EventKit, the
 framework Calendar.app itself uses. It doesn't use AppleScript, and Calendar.app
-doesn't need to be open.
+doesn't need to be open. It also reads and changes Apple Reminders, under
+[`rcal reminders`](#reminders).
 
 ## Built for AI agents
 
@@ -62,8 +63,9 @@ $ rcal add "Dinner with Sam" -s "2026-12-16 20:00" -d 2h -c Home -A 1h --json
 Paste this into your `CLAUDE.md`, `AGENTS.md` or your agent's instructions:
 
 ```markdown
-## Calendar
-Use `rcal` for my Apple Calendar (run `rcal --help` and `rcal <command> --help`).
+## Calendar and reminders
+Use `rcal` for my Apple Calendar, and `rcal reminders` for my Apple Reminders
+(run `rcal --help` and `rcal <command> --help`).
 - Always add `--json`, and take event ids from its output.
 - Dates: `YYYY-MM-DD` or `"YYYY-MM-DD HH:MM"` in local time. Durations: `45m`, `2h`.
 - Check every change with `rcal show <id> --json`. For one recurring
@@ -93,7 +95,8 @@ The first time you run rcal, macOS asks whether **rcal** may access your
 calendars. Click Allow. That one grant covers rcal wherever it runs, from
 Terminal, an editor or an AI agent, and you can change it in
 System Settings > Privacy & Security > Calendars. [`src/identity.rs`](src/identity.rs)
-explains how rcal asks in its own name.
+explains how rcal asks in its own name. Reminders is a separate permission:
+macOS asks the first time you run a `rcal reminders` command.
 
 rcal is signed only for your Mac (ad hoc), so macOS may ask again after you
 upgrade or rebuild it.
@@ -178,6 +181,28 @@ removes them. Switching between timed and all-day requires `--alert` or
 `--no-alerts` if the event already has relative alerts, so their meaning does
 not silently change.
 
+### Reminders
+
+```bash
+rcal reminders lists                        # your lists
+rcal reminders list                         # open reminders, soonest due first
+rcal reminders list -c Shopping --done      # completed ones in one list
+rcal reminders add "Call the bank" --due "2026-12-15 10:00"   # alerts at 10:00
+rcal reminders add "Renew passport" --due 2027-01-10 -A 0     # alerts at 09:00
+rcal reminders add "Water plants" --due 2026-12-14 -r weekly
+rcal reminders add "Milk" -c Shopping
+rcal reminders update <id> --due "2026-12-16 10:00"
+rcal reminders done <id>                    # --undo to reopen
+rcal reminders delete <id>
+```
+
+`rcal r` is short for `rcal reminders`. `--json` works here too. A reminder due
+at a time alerts you then unless you pass `-A` or `--no-alerts`; one due on a
+date only alerts when you pass `-A`, counted from 09:00. Moving the due date
+moves its alerts, and `--due ""` removes the date. Completing a repeating
+reminder moves it to its next date, and `delete` removes the whole series.
+`--repeat` and `-A` need a due date.
+
 ### Accounts and calendars
 
 rcal sees every account added in System Settings > Internet Accounts, which is
@@ -204,12 +229,14 @@ cargo uninstall rcal
 ```
 
 Add the same `--root` you installed with, if any. Then remove rcal from
-System Settings > Privacy & Security > Calendars.
+System Settings > Privacy & Security > Calendars and Reminders.
 
 ## Limits
 
 - macOS only, since it relies on EventKit.
 - An event that spans several days is listed only under its first visible day.
+- `today` and `list` show events only; reminders have their own `list`.
+- Reminder tags, subtasks, priorities and location alerts can't be set.
 - rcal doesn't invite people to events or show who's attending.
 - To ask for calendar access in its own name, rcal uses
   `responsibility_spawnattrs_setdisclaim`, a function in libSystem that's
@@ -221,6 +248,7 @@ System Settings > Privacy & Security > Calendars.
 | --- | --- |
 | `src/main.rs` | Commands, flags and output |
 | `src/store.rs` | A safe wrapper around EventKit ([`objc2-event-kit`](https://crates.io/crates/objc2-event-kit)) |
+| `src/reminders.rs` | The `rcal reminders` commands |
 | `src/when.rs` | Date and duration parsing |
 | `src/identity.rs` | Asks macOS for calendar access as rcal |
 | `build.rs`, `Info.plist` | Put the text macOS shows in its permission prompt into the binary |

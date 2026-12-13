@@ -50,3 +50,10 @@ fn rejects_invalid_add_before_accessing_calendar() {
         "needs an end time",
     );
 }
+
+#[test]
+fn rejects_invalid_reminders_before_accessing_them() {
+    assert_runtime_error(&["reminders", "update", "unused-id"], "at least one change");
+    assert_runtime_error(&["reminders", "add", "unused", "-A", "0"], "need --due");
+    assert_runtime_error(&["reminders", "add", "unused", "-r", "daily"], "need --due");
+}

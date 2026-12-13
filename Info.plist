@@ -10,5 +10,9 @@
     <string>rcal reads and changes your calendar events from the command line.</string>
     <key>NSCalendarsUsageDescription</key>
     <string>rcal reads and changes your calendar events from the command line.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>rcal reads and changes your reminders from the command line.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>rcal reads and changes your reminders from the command line.</string>
 </dict>
 </plist>

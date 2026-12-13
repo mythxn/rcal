@@ -2,7 +2,7 @@
 name = "rcal"
 version = "0.1.0"
 edition = "2024"
-description = "A small Apple Calendar CLI built on EventKit"
+description = "A small Apple Calendar and Reminders CLI built on EventKit"
 license = "MIT"
 repository = "https://github.com/mythxn/rcal"
 readme = "README.md"
@@ -20,10 +20,10 @@ objc2 = "0.6"
 objc2-event-kit = { version = "0.3", default-features = false, features = [
     "std", "block2", "bitflags",
     "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject",
-    "EKSource", "EKTypes", "EKError", "EKRecurrenceRule", "EKRecurrenceEnd", "EKRecurrenceDayOfWeek", "EKAlarm",
+    "EKSource", "EKTypes", "EKError", "EKRecurrenceRule", "EKRecurrenceEnd", "EKRecurrenceDayOfWeek", "EKAlarm", "EKReminder",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std", "NSString", "NSDate", "NSArray", "NSError", "NSPredicate", "NSSet", "NSObject", "NSEnumerator",
+    "std", "NSString", "NSDate", "NSArray", "NSError", "NSPredicate", "NSSet", "NSObject", "NSEnumerator", "NSCalendar",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
