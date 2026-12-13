@@ -307,7 +307,9 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Show { id, on } => {
-            let ev = Store::open()?.find_event(&id, day_of(on.as_deref())?)?;
+            // The event reads its details from the store, so keep it open.
+            let store = Store::open()?;
+            let ev = store.find_event(&id, day_of(on.as_deref())?)?;
             let info = event_info(&ev)?;
             if json {
                 return print_json(&info);
